@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# vpn-watchdog.sh — VPN kill-switch verifier & container self-healer for Gluetun stacks
+# vpn-watchdog.sh - VPN kill-switch verifier & container self-healer for Gluetun stacks
 # Verifies VPN container health, checks for IP leaks against host WAN IP,
 # and heals detached/stuck dependent containers without endless restart loops.
 # Requires: bash, docker, curl or wget (on host & inside containers)
@@ -10,8 +10,9 @@ set -u
 VPN_CONTAINER="${VPN_CONTAINER:-gluetun}"
 APP_CONTAINER="${APP_CONTAINER:-qbittorrent}"
 LOG_FILE="${LOG_FILE:-/var/log/vpn-watchdog.log}"
-STATE_FILE="/tmp/vpn-watchdog.state"
-LOCK_FILE="/tmp/vpn-watchdog.lock"
+STATE_DIR="${STATE_DIR:-/tmp}"   # lock, state, and heartbeat files
+STATE_FILE="$STATE_DIR/vpn-watchdog.state"
+LOCK_FILE="$STATE_DIR/vpn-watchdog.lock"
 MAX_HEALS_PER_WINDOW="${MAX_HEALS_PER_WINDOW:-3}"
 HEAL_WINDOW_SECS="${HEAL_WINDOW_SECS:-21600}" # 6 hours
 DRY_RUN="${1:-}"
@@ -19,6 +20,14 @@ DRY_RUN="${1:-}"
 # Alerts. Healthy OK / DRY-RUN lines stay silent. Webhook is optional.
 ALERT_STDERR="${ALERT_STDERR:-true}"
 WEBHOOK_URL="${WEBHOOK_URL:-}"
+
+# Heartbeat. One "OK: heartbeat" line per interval proves this watchdog still runs.
+# A log with no recent heartbeat means cron or the script is broken. 0 disables it.
+HEARTBEAT_HOURS="${HEARTBEAT_HOURS:-24}"
+HEARTBEAT_FILE="$STATE_DIR/vpn-watchdog.heartbeat"
+
+# Services that return the caller's public IPv4 address as plain text (space separated, tried in order).
+IP_CHECK_URLS="${IP_CHECK_URLS:-https://api.ipify.org https://ifconfig.me/ip}"
 
 if command -v flock >/dev/null 2>&1; then
   exec 9>"$LOCK_FILE"
@@ -77,6 +86,24 @@ log() {
   notify_alert "$line"
 }
 
+# Writes one "OK: heartbeat (...)" line per HEARTBEAT_HOURS (10 minute grace for cron jitter).
+# OK lines are never sent as alerts. In dry-run it only reports that a heartbeat is due.
+heartbeat() {
+  local detail="$1" now last=0 interval
+  [[ "$HEARTBEAT_HOURS" =~ ^[0-9]+$ ]] && [ "$HEARTBEAT_HOURS" -gt 0 ] || return 0
+  if [ "$DRY_RUN" = "--dry-run" ]; then
+    log "DRY-RUN heartbeat (every ${HEARTBEAT_HOURS}h): $detail"
+    return 0
+  fi
+  now=$(date +%s)
+  [ -f "$HEARTBEAT_FILE" ] && last=$(stat -c %Y "$HEARTBEAT_FILE" 2>/dev/null || echo 0)
+  interval=$((HEARTBEAT_HOURS * 3600 - 600))
+  if [ $((now - last)) -ge "$interval" ]; then
+    log "OK: heartbeat ($detail)"
+    : > "$HEARTBEAT_FILE" 2>/dev/null || true
+  fi
+}
+
 if [ -f "$LOG_FILE" ] && [ "$(stat -c%s "$LOG_FILE" 2>/dev/null || echo 0)" -gt 524288 ]; then
   mv -f "$LOG_FILE" "${LOG_FILE}.old"
 fi
@@ -86,7 +113,7 @@ fetch_host_ip() {
   if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
     return 1
   fi
-  for url in "https://api.ipify.org" "https://ifconfig.me/ip"; do
+  for url in $IP_CHECK_URLS; do
     if command -v curl >/dev/null 2>&1; then
       ip=$(curl -fsS --max-time 6 "$url" 2>/dev/null | tr -d '[:space:]')
     else
@@ -102,8 +129,8 @@ fetch_host_ip() {
 
 fetch_container_ip() {
   local cname="$1"
-  local ip=""
-  for url in "https://api.ipify.org" "https://ifconfig.me/ip"; do
+  local ip="" url
+  for url in $IP_CHECK_URLS; do
     ip=$(docker exec "$cname" sh -c "curl -fsS --max-time 6 '$url' 2>/dev/null || wget -qO- -T 6 '$url' 2>/dev/null" 2>/dev/null | tr -d '[:space:]')
     if [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
       echo "$ip"
@@ -134,6 +161,7 @@ if [ -f "$STATE_FILE" ]; then
 fi
 
 save_state() {
+  [ "$DRY_RUN" = "--dry-run" ] && return 0   # a dry run must never change state
   cat > "$STATE_FILE" <<STATEEOF
 STRIKES=$STRIKES
 HEAL_COUNT=$HEAL_COUNT
@@ -154,6 +182,7 @@ if [ "$APP_RUNNING" != "true" ]; then
   if [ "$DRY_RUN" = "--dry-run" ]; then
     log "DRY-RUN INFO: $APP_CONTAINER is not running (state=$APP_RUNNING); nothing to guard"
   fi
+  heartbeat "$APP_CONTAINER not running (state=$APP_RUNNING); nothing to guard"
   exit 0
 fi
 
@@ -170,7 +199,7 @@ VPN_IP=$([ "$VPN_RUNNING" = "true" ] && fetch_container_ip "$VPN_CONTAINER" || e
 APP_IP=$(fetch_container_ip "$APP_CONTAINER" || echo "")
 
 if [ -n "$HOST_IP" ] && [ -n "$APP_IP" ] && [ "$APP_IP" = "$HOST_IP" ]; then
-  log "CRITICAL: VPN LEAK DETECTED! $APP_CONTAINER egress IP ($APP_IP) matches host WAN IP ($HOST_IP) — stopping $APP_CONTAINER immediately"
+  log "CRITICAL: VPN LEAK DETECTED! $APP_CONTAINER egress IP ($APP_IP) matches host WAN IP ($HOST_IP) - stopping $APP_CONTAINER immediately"
   if [ "$DRY_RUN" != "--dry-run" ]; then
     docker stop -t 15 "$APP_CONTAINER" >> "$LOG_FILE" 2>&1 || true
   fi
@@ -215,6 +244,8 @@ if [ "${#PROBLEMS[@]}" -eq 0 ]; then
   elif [ "$DRY_RUN" = "--dry-run" ]; then
     log "DRY-RUN OK: $VPN_CONTAINER=$VPN_IP ($VPN_HEALTH), $APP_CONTAINER=$APP_IP, host=$HOST_IP (no leak)"
   fi
+  if [ -n "$HOST_IP" ]; then LEAK_NOTE="leak check ok"; else LEAK_NOTE="leak check SKIPPED, host IP unavailable"; fi
+  heartbeat "$VPN_CONTAINER $VPN_HEALTH, $APP_CONTAINER egress matches the VPN, $LEAK_NOTE"
   STRIKES=0
   save_state
   exit 0
@@ -224,13 +255,13 @@ STRIKES=$((STRIKES + 1))
 PROB_STR="${PROBLEMS[*]}"
 
 if [ "$STRIKES" -lt 2 ]; then
-  log "WARN (strike 1/2): VPN stack issue detected ($PROB_STR) — waiting one cycle before healing"
+  log "WARN (strike 1/2): VPN stack issue detected ($PROB_STR) - waiting one cycle before healing"
   save_state
   exit 0
 fi
 
 if [ "$HEAL_COUNT" -ge "$MAX_HEALS_PER_WINDOW" ]; then
-  log "ERROR: VPN stack still degraded ($PROB_STR) but reached max $MAX_HEALS_PER_WINDOW heals in $((HEAL_WINDOW_SECS/3600))h — stopping $APP_CONTAINER for safety"
+  log "ERROR: VPN stack still degraded ($PROB_STR) but reached max $MAX_HEALS_PER_WINDOW heals in $((HEAL_WINDOW_SECS/3600))h - stopping $APP_CONTAINER for safety"
   if [ "$DRY_RUN" != "--dry-run" ]; then
     docker stop -t 15 "$APP_CONTAINER" >> "$LOG_FILE" 2>&1 || true
   fi
@@ -242,7 +273,7 @@ fi
 HEAL_COUNT=$((HEAL_COUNT + 1))
 STRIKES=0
 save_state
-log "ACTION (heal $HEAL_COUNT/$MAX_HEALS_PER_WINDOW): sustained VPN issue ($PROB_STR) — healing stack"
+log "ACTION (heal $HEAL_COUNT/$MAX_HEALS_PER_WINDOW): sustained VPN issue ($PROB_STR) - healing stack"
 
 if [ "$DRY_RUN" != "--dry-run" ]; then
   if [ -n "$COMPOSE_DIR" ] && [ -d "$COMPOSE_DIR" ] && docker compose version >/dev/null 2>&1; then
