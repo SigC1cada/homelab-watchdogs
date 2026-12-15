@@ -1,6 +1,6 @@
 # homelab-watchdogs
 
-Three small Bash watchdogs for a TrueNAS SCALE or other Linux Docker home server. A healthy run writes nothing to its log.
+Three small Bash watchdogs for a TrueNAS SCALE or other Linux Docker home server. A healthy run writes nothing to its log except one `OK: heartbeat` line per day (see [Heartbeat](#heartbeat)).
 
 > **Tested setup.** I built these for my own TrueNAS SCALE Jellyfin/Docker home server, and that is the only machine I have explicitly tested: an Intel i3-14100 with 4 SATA HDDs and 1 NVMe. Run each script with `--dry-run` on your host before you schedule it.
 
@@ -14,7 +14,7 @@ Three small Bash watchdogs for a TrueNAS SCALE or other Linux Docker home server
 
 ## Measured Overhead
 
-Timed on that TrueNAS SCALE server (Intel i3-14100, 4 SATA HDDs + 1 NVMe). Healthy runs append **0 bytes** to the log.
+Timed on that TrueNAS SCALE server (Intel i3-14100, 4 SATA HDDs + 1 NVMe). Healthy runs append nothing to the log apart from the daily heartbeat line. The timings below were taken on v1.0 and have not been re-measured for v1.1.
 
 | Script | Schedule | Wall clock | CPU time |
 | --- | --- | --- | --- |
@@ -167,7 +167,7 @@ Jellyfin installed as a systemd service is not a container. The thermal script w
 
 ### thermal-watchdog.sh
 
-State is kept in `/tmp/thermal-watchdog.state`. A reboot starts over at normal. Cron every 5 minutes:
+State is kept in `$STATE_DIR/thermal-watchdog.state` (`/tmp` by default). A reboot starts over at normal. Cron every 5 minutes:
 
 1. **Strike 1.** Log a warning and wait. A short transcode or scrub can clear on its own.
 2. **Strike 2.** Save the names of containers that are running, stop them with `docker stop -t 30`, and enter cooldown. Containers that were already stopped are left alone.
@@ -189,8 +189,12 @@ A sensor is healthy at the safe value. It counts as warm only above that value.
 | `NVME_MAX` / `NVME_SAFE` | `75` / `65` | NVMe redline and healthy temperature (°C) |
 | `PROBATION_SECS` | `7200` | Probation length after a recovery |
 | `LOG_FILE` | `/var/log/thermal-watchdog.log` | Log path. Copied to `LOG_FILE.old` past 512 KB |
+| `STATE_DIR` | `/tmp` | Where the lock, state, stopped-container list, and heartbeat files live |
+| `HEARTBEAT_HOURS` | `24` | Hours between `OK: heartbeat` lines. `0` turns it off |
 
-`--dry-run` prints the line it would have logged. It does not stop containers or power off.
+`--dry-run` prints the line it would have logged. It does not stop containers, power off, or change the saved state.
+
+If no temperature can be read at all (no `sensors`, no thermal zones, no `smartctl` data), the script logs `ERROR: no temperature sensor could be read` and exits 1 on every run instead of reporting a false all-clear. Fix the sensor source or the permissions.
 
 ### vpn-watchdog.sh
 
@@ -207,8 +211,13 @@ Defaults to the containers `gluetun` and `qbittorrent`. If the app container is 
 | `MAX_HEALS_PER_WINDOW` | `3` | Restarts allowed before the app is stopped |
 | `HEAL_WINDOW_SECS` | `21600` | Length of that window (6 hours) |
 | `LOG_FILE` | `/var/log/vpn-watchdog.log` | Log path. Copied to `LOG_FILE.old` past 512 KB |
+| `IP_CHECK_URLS` | `https://api.ipify.org https://ifconfig.me/ip` | Space separated services that return the caller's public IPv4 address as plain text, tried in order. Point it at your own service if you prefer |
+| `STATE_DIR` | `/tmp` | Where the lock, state, and heartbeat files live |
+| `HEARTBEAT_HOURS` | `24` | Hours between `OK: heartbeat` lines. `0` turns it off |
 
-`--dry-run` prints the check and does not stop or restart anything.
+`--dry-run` prints the check and does not stop, restart, or change the saved strike and heal counters.
+
+The leak comparison needs the host's public address. When it cannot be fetched, the leak check is skipped and the heartbeat line says `leak check SKIPPED`. The app-versus-VPN address comparison still runs.
 
 ### storage-watchdog.sh
 
@@ -217,16 +226,26 @@ Once a day is enough. On a problem it appends one warning line to the log, repea
 - A ZFS pool is not `ONLINE`, is at or above 80% full, or has non-zero read, write, or checksum errors
 - A SATA or SAS disk fails its SMART health check, or has reallocated, pending, or uncorrectable sectors
 - An NVMe drive fails SMART, has a non-zero critical warning, has media errors, or its percentage used is at or above 85%
+- A pool's last completed scrub is 35 or more days old, or it has no completed scrub on record and the pool itself is 35 or more days old (a canceled scrub does not count as completed)
+- A scrub has been running or paused for 3 or more days, which usually means it is stuck
+- `smartctl` could not read a disk at all (distinct from a sleeping disk)
 
-Sleeping SATA and SAS disks are left asleep (`smartctl -n standby`). An exit status of 2 is recorded as standby and is not a warning. NVMe partitions (`nvme0n1p1` and so on) are skipped.
+Sleeping SATA and SAS disks are left asleep (`smartctl -n standby`). When `smartctl` reports exit bit 2 and says the disk is in standby, that is recorded as standby and is not a warning. Exit bit 2 without a standby message means the device could not be opened, and that is a warning. NVMe partitions (`nvme0n1p1` and so on) are skipped.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `POOL_CAP_WARN` | `80` | Warn when a pool is at or above this percent full |
 | `NVME_WEAR_WARN` | `85` | Warn when NVMe percentage used is at or above this |
+| `SCRUB_MAX_AGE_DAYS` | `35` | Warn when the last completed scrub is at least this old. `0` turns the scrub checks off |
+| `SCRUB_STUCK_DAYS` | `3` | Warn when a scrub has been running or paused this long |
+| `SCRUB_IGNORE_POOLS` | empty | Space separated pool names to skip in the scrub checks |
 | `LOG_FILE` | `/var/log/storage-watchdog.log` | Log path. Copied to `LOG_FILE.old` past 512 KB |
+| `STATE_DIR` | `/tmp` | Where the lock and heartbeat files live |
+| `HEARTBEAT_HOURS` | `24` | Hours between `OK: heartbeat` lines. `0` turns it off |
 
-`--dry-run` and `--verbose` print the summary. A scheduled run with nothing to report writes no log line.
+`--dry-run` and `--verbose` print the summary. A scheduled run with nothing to report writes no log line apart from the daily heartbeat.
+
+**Scrub schedules can silently skip.** Some schedulers (TrueNAS scrub tasks, for example) have a threshold in days and skip a run when the pool's last scrub is newer than that threshold, counting from pool creation when there is no scrub on record. A weekly schedule with a 35 day threshold therefore scrubs about every 35 days, and a brand new pool shows no scrub for over a month. The scrub check above is independent of the scheduler, so it catches a scrub that never runs or never finishes. Start one by hand with `zpool scrub <pool>` when it reports overdue.
 
 ## Notifications & Alerting
 
@@ -264,6 +283,16 @@ WEBHOOK_URL='https://hooks.slack.com/services/T00/B00/xxx' /mnt/<pool>/scripts/s
 ALERT_STDERR=false /mnt/<pool>/scripts/thermal-watchdog.sh
 ```
 
+## Heartbeat
+
+Each script writes one line such as `OK: heartbeat (stage=normal CPU=41C sda=36C)` every `HEARTBEAT_HOURS` (default 24, with a 10 minute grace for cron jitter). It is never sent as an alert. Because a healthy run is otherwise silent, a log with no recent heartbeat means cron stopped, the script is failing before it logs, or the host was down. Check the newest heartbeat age from your own monitoring, for example:
+
+```bash
+find /var/log -name '*-watchdog.log' -mmin +1500   # no write in about 25 hours
+```
+
+The heartbeat timestamp is kept in `$STATE_DIR/<script>.heartbeat`, so a reboot (which clears `/tmp`) writes a fresh heartbeat on the next run. `--dry-run` only reports that a heartbeat is due and never writes one.
+
 ## Logs
 
 | File | Script |
@@ -272,7 +301,7 @@ ALERT_STDERR=false /mnt/<pool>/scripts/thermal-watchdog.sh
 | `/var/log/vpn-watchdog.log` | `vpn-watchdog.sh` |
 | `/var/log/storage-watchdog.log` | `storage-watchdog.sh` |
 
-Runtime state for the thermal and VPN scripts is under `/tmp` and is cleared on reboot. Each script also takes a non-blocking lock in `/tmp` so a slow run does not overlap the next cron tick.
+Runtime state for the thermal and VPN scripts, and the heartbeat timestamps, are under `STATE_DIR` (default `/tmp`) and are cleared on reboot. Set `STATE_DIR` to persistent storage to keep them. Each script also takes a non-blocking lock in `STATE_DIR` so a slow run does not overlap the next cron tick.
 
 ## License
 

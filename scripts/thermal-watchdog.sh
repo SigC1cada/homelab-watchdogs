@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# thermal-watchdog.sh — 24/7 local thermal protection for Linux / TrueNAS SCALE Docker servers
+# thermal-watchdog.sh - 24/7 local thermal protection for Linux / TrueNAS SCALE Docker servers
 # Checks CPU, HDD (SATA & SAS), and NVMe temperatures every 5 minutes via cron.
 # Requires: bash, smartmontools (smartctl); optional: lm-sensors (sensors), docker
 
@@ -22,14 +22,20 @@ PROBATION_SECS="${PROBATION_SECS:-7200}"
 
 # Log & runtime state paths
 LOG_FILE="${LOG_FILE:-/var/log/thermal-watchdog.log}"
-STATE_FILE="/tmp/thermal-watchdog.state"
-STOPPED_LIST="/tmp/thermal-watchdog-stopped"
-LOCK_FILE="/tmp/thermal-watchdog.lock"
+STATE_DIR="${STATE_DIR:-/tmp}"   # lock, state, and heartbeat files
+STATE_FILE="$STATE_DIR/thermal-watchdog.state"
+STOPPED_LIST="$STATE_DIR/thermal-watchdog-stopped"
+LOCK_FILE="$STATE_DIR/thermal-watchdog.lock"
 DRY_RUN="${1:-}"
 
 # Alerts. Healthy OK / DRY-RUN lines stay silent. Webhook is optional.
 ALERT_STDERR="${ALERT_STDERR:-true}"
 WEBHOOK_URL="${WEBHOOK_URL:-}"
+
+# Heartbeat. One "OK: heartbeat" line per interval proves this watchdog still runs.
+# A log with no recent heartbeat means cron or the script is broken. 0 disables it.
+HEARTBEAT_HOURS="${HEARTBEAT_HOURS:-24}"
+HEARTBEAT_FILE="$STATE_DIR/thermal-watchdog.heartbeat"
 
 # Prevent overlapping cron runs if docker stop takes a while
 if command -v flock >/dev/null 2>&1; then
@@ -87,6 +93,24 @@ log() {
     OK:*|DRY-RUN*) return ;;
   esac
   notify_alert "$line"
+}
+
+# Writes one "OK: heartbeat (...)" line per HEARTBEAT_HOURS (10 minute grace for cron jitter).
+# OK lines are never sent as alerts. In dry-run it only reports that a heartbeat is due.
+heartbeat() {
+  local detail="$1" now last=0 interval
+  [[ "$HEARTBEAT_HOURS" =~ ^[0-9]+$ ]] && [ "$HEARTBEAT_HOURS" -gt 0 ] || return 0
+  if [ "$DRY_RUN" = "--dry-run" ]; then
+    log "DRY-RUN heartbeat (every ${HEARTBEAT_HOURS}h): $detail"
+    return 0
+  fi
+  now=$(date +%s)
+  [ -f "$HEARTBEAT_FILE" ] && last=$(stat -c %Y "$HEARTBEAT_FILE" 2>/dev/null || echo 0)
+  interval=$((HEARTBEAT_HOURS * 3600 - 600))
+  if [ $((now - last)) -ge "$interval" ]; then
+    log "OK: heartbeat ($detail)"
+    : > "$HEARTBEAT_FILE" 2>/dev/null || true
+  fi
 }
 
 # Rotate log if > 512 KB
@@ -150,6 +174,12 @@ for d in /dev/nvme[0-9]*n[0-9]*; do
   fi
 done
 
+# Blind check: with no readable temperature at all this watchdog protects nothing.
+if [ -z "${CPU_TEMP:-}" ] && [ -z "$HDD_SUMMARY" ] && [ -z "$NVME_SUMMARY" ]; then
+  log "ERROR: no temperature sensor could be read (sensors, thermal zones, smartctl); thermal protection is blind"
+  exit 1
+fi
+
 # Load state: STAGE (normal|warn|cooldown|probation), COOLDOWN_TICKS, PROBATION_UNTIL.
 # Parse assignments only. Never source the file: it lives in /tmp and this script runs as root.
 STAGE="normal"
@@ -174,6 +204,7 @@ if [ -f "$STATE_FILE" ]; then
 fi
 
 save_state() {
+  [ "$DRY_RUN" = "--dry-run" ] && return 0   # a dry run must never change state
   cat > "$STATE_FILE" <<STATEEOF
 STAGE=$STAGE
 COOLDOWN_TICKS=$COOLDOWN_TICKS
@@ -192,7 +223,7 @@ stop_running_containers() {
 
 graceful_poweroff() {
   local reason="$1"
-  log "CRITICAL: $reason — stopping any running containers and powering off server"
+  log "CRITICAL: $reason - stopping any running containers and powering off server"
   if [ "$DRY_RUN" != "--dry-run" ]; then
     if command -v docker >/dev/null 2>&1; then
       mapfile -t RUNNING < <(docker ps -q 2>/dev/null || true)
@@ -229,7 +260,7 @@ fi
 case "$STAGE" in
   normal)
     if [ "$IS_HOT" -eq 1 ]; then
-      log "WARN (strike 1): redline detected ($REASON_STR) — watching for sustained heat"
+      log "WARN (strike 1): redline detected ($REASON_STR) - watching for sustained heat"
       STAGE="warn"
       save_state
     elif [ "$DRY_RUN" = "--dry-run" ]; then
@@ -239,7 +270,7 @@ case "$STAGE" in
 
   warn)
     if [ "$IS_HOT" -eq 1 ]; then
-      log "ACTION (strike 2): sustained redline ($REASON_STR) — stopping running containers for cooldown"
+      log "ACTION (strike 2): sustained redline ($REASON_STR) - stopping running containers for cooldown"
       if [ "$DRY_RUN" != "--dry-run" ]; then
         stop_running_containers
       fi
@@ -258,7 +289,7 @@ case "$STAGE" in
     if [ "$IS_HOT" -eq 1 ]; then
       graceful_poweroff "still redlining during cooldown ($REASON_STR)"
     elif [ "$IS_HEALTHY" -eq 1 ]; then
-      log "RECOVERY: temps cooled to healthy (CPU=${CPU_TEMP:-n/a}C ${HDD_SUMMARY}${NVME_SUMMARY}) — restarting stopped containers under probation"
+      log "RECOVERY: temps cooled to healthy (CPU=${CPU_TEMP:-n/a}C ${HDD_SUMMARY}${NVME_SUMMARY}) - restarting stopped containers under probation"
       if [ "$DRY_RUN" != "--dry-run" ] && [ -s "$STOPPED_LIST" ] && command -v docker >/dev/null 2>&1; then
         while IFS= read -r c; do
           if [ -n "$c" ]; then
@@ -274,7 +305,7 @@ case "$STAGE" in
     elif [ "$COOLDOWN_TICKS" -ge 2 ]; then
       graceful_poweroff "failed to cool down to safe temps after 10m with containers stopped (${WARM_REASONS[*]})"
     else
-      log "COOLDOWN: below redline but still warm (${WARM_REASONS[*]}) — waiting one more 5m cycle"
+      log "COOLDOWN: below redline but still warm (${WARM_REASONS[*]}) - waiting one more 5m cycle"
       save_state
     fi
     ;;
@@ -287,3 +318,5 @@ case "$STAGE" in
     fi
     ;;
 esac
+
+heartbeat "stage=$STAGE CPU=${CPU_TEMP:-n/a}C ${HDD_SUMMARY}${NVME_SUMMARY}"
